@@ -1,5 +1,2 @@
-# These owners will be the default owners for everything in
-# the repo. Unless a later match takes precedence,
-# @ .Author  will be requested for review when someone 
-# opens a pull request.
-*       @ .Author 
+# Default repository owner requested for pull request review.
+* @frozen425

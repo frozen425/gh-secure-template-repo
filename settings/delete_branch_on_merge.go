@@ -4,7 +4,7 @@ import (
 	"context"
 	"fmt"
 
-	"github.com/google/go-github/v68/github"
+	"github.com/google/go-github/v93/github"
 )
 
 // DeleteBranchOnMergeManager checks whether head branches are automatically
@@ -16,14 +16,15 @@ type DeleteBranchOnMergeManager struct {
 func NewDeleteBranchOnMergeManager() *DeleteBranchOnMergeManager {
 	return &DeleteBranchOnMergeManager{
 		setting: SecuritySetting{
-			Name:           "delete_branch_on_merge",
-			Description:    "Head branches are automatically deleted after PR merge",
-			Type:           SecurityTypeRepoSetting,
-			Visibility:     VisibilityAny,
-			Plan:           PlanAny,
-			Severity:       SeverityLow,
-			RequiredScopes: []string{"repo"},
-			IsAvailable: func(info *RepoInfo) (bool, string) {
+			Name:              "delete_branch_on_merge",
+			Description:       "Head branches are automatically deleted after PR merge",
+			RemediationAction: "enable delete_branch_on_merge on repository",
+			Type:              SecurityTypeRepoSetting,
+			Visibility:        VisibilityAny,
+			Plan:              PlanAny,
+			Severity:          SeverityLow,
+			RequiredScopes:    []string{"repo"},
+			IsAvailable: func(_ *RepoInfo) (bool, string) {
 				return true, ""
 			},
 		},
@@ -33,7 +34,8 @@ func NewDeleteBranchOnMergeManager() *DeleteBranchOnMergeManager {
 func (m *DeleteBranchOnMergeManager) GetSetting() SecuritySetting { return m.setting }
 
 func (m *DeleteBranchOnMergeManager) GetValue(ctx context.Context, client *github.Client, config Config, info *RepoInfo) SecuritySettingValue {
-	repo, _, err := client.Repositories.Get(ctx, config.Owner, config.Name)
+	snap := info.EnsureSnapshot()
+	repo, err := snap.GetRepo(ctx, client, config.Owner, config.Name)
 	if err != nil {
 		return SecuritySettingValue{Enabled: false, Error: fmt.Errorf("error checking delete branch on merge: %w", err)}
 	}
@@ -42,16 +44,16 @@ func (m *DeleteBranchOnMergeManager) GetValue(ctx context.Context, client *githu
 	}
 }
 
-func (m *DeleteBranchOnMergeManager) Enable(ctx context.Context, client *github.Client, config Config, info *RepoInfo) error {
+func (m *DeleteBranchOnMergeManager) Enable(ctx context.Context, client *github.Client, config Config, _ *RepoInfo) error {
 	_, _, err := client.Repositories.Edit(ctx, config.Owner, config.Name, &github.Repository{
-		DeleteBranchOnMerge: github.Ptr(true),
+		DeleteBranchOnMerge: new(true),
 	})
 	return err
 }
 
-func (m *DeleteBranchOnMergeManager) Disable(ctx context.Context, client *github.Client, config Config, info *RepoInfo) error {
+func (m *DeleteBranchOnMergeManager) Disable(ctx context.Context, client *github.Client, config Config, _ *RepoInfo) error {
 	_, _, err := client.Repositories.Edit(ctx, config.Owner, config.Name, &github.Repository{
-		DeleteBranchOnMerge: github.Ptr(false),
+		DeleteBranchOnMerge: new(false),
 	})
 	return err
 }

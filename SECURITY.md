@@ -2,17 +2,14 @@
 
 ## Supported Versions
 
-Use this section to tell people about which versions of your project are
-currently being supported with security updates.
+Security updates are applied to the latest `main` branch and latest tagged release.
 
-| Version | Supported          |
-| ------- | ------------------ |
-| 1.0.x   | :white_check_mark: |
+| Version | Supported |
+| :--- | :---: |
+| `main` / latest | ✅ |
 
-## Reporting a Security Issue
+## Reporting a Vulnerability
 
-If you discover a security issue in this project, please report it by sending an
-email to security@ .Author .com. This will help us ensure that we can provide
-fixes before the vulnerability is exploited.
+Please **do not** report security vulnerabilities through public GitHub issues.
 
-Please do not create a public GitHub issue.
+Instead, submit a private report via [GitHub Private Vulnerability Reporting](https://github.com/frozen425/gh-secure-template-repo/security/advisories/new) so we can triage and remediate the issue before public disclosure.

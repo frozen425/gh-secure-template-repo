@@ -3,18 +3,38 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"os"
+	"os/signal"
+	"regexp"
 	"strings"
+	"syscall"
 	"time"
 
-	"github.com/google/go-github/v68/github"
-	"golang.org/x/oauth2"
+	"github.com/google/go-github/v93/github"
 
-	"gh-secure-template-repo/internal/auth"
-	applog "gh-secure-template-repo/internal/log"
-	"gh-secure-template-repo/settings"
+	"github.com/frozen425/gh-secure-template-repo/internal/auth"
+	applog "github.com/frozen425/gh-secure-template-repo/internal/log"
+	"github.com/frozen425/gh-secure-template-repo/settings"
+)
+
+const (
+	exitOK          = 0
+	exitFailed      = 1
+	exitUsage       = 2
+	exitInterrupted = 130
+
+	defaultAPITimeout = 30 * time.Second
+	defaultApplyDelay = 5 * time.Second
+)
+
+var (
+	githubOwnerRe    = regexp.MustCompile(`^[a-zA-Z0-9]([a-zA-Z0-9_-]{0,37}[a-zA-Z0-9])?$`)
+	githubRepoNameRe = regexp.MustCompile(`^[a-zA-Z0-9._-]{1,100}$`)
+	githubClientIDRe = regexp.MustCompile(`^[a-zA-Z0-9._-]{1,128}$`)
 )
 
 // authFlags are parsed early and may short-circuit before repo flags are needed.
@@ -23,90 +43,208 @@ type authFlags struct {
 	Logout   bool
 	Revoke   bool
 	ClientID string
+	GHUser   string
 }
 
-func parseFlags() (*settings.Config, *authFlags, error) {
+func boolCount(flags ...bool) int {
+	n := 0
+	for _, f := range flags {
+		if f {
+			n++
+		}
+	}
+	return n
+}
+
+func parseFlags(args []string, errOut io.Writer) (*settings.Config, *authFlags, error) {
 	config := &settings.Config{}
 	af := &authFlags{}
 
-	flag.StringVar(&config.Name, "name", "", "Repository name")
-	flag.StringVar(&config.Description, "description", "", "Repository description")
-	flag.StringVar(&config.Owner, "owner", "", "Repository owner")
-	flag.StringVar(&config.Author, "author", "", "Author name")
-	flag.StringVar(&config.Org, "org", "", "Organization name")
-	flag.BoolVar(&config.Private, "private", false, "Private repository")
-	flag.BoolVar(&config.ForceUpdate, "force", false, "Force update / skip confirmation")
-	flag.BoolVar(&config.TempDisable, "temp-disable", false, "Temporarily disable")
-	flag.BoolVar(&config.Debug, "debug", false, "Enable debug logging")
-	flag.StringVar(&config.License, "license", "", "License template")
-	flag.BoolVar(&config.DryRun, "dry-run", false, "Dry run mode")
-	flag.BoolVar(&config.Assess, "assess", false, "Run security assessment (default when no mode flag is set)")
-	flag.BoolVar(&config.Apply, "apply", false, "Apply remediation to failing checks")
-	flag.StringVar(&config.Date, "date", time.Now().Format("2006-01-02"), "Date (YYYY-MM-DD)")
+	fs := flag.NewFlagSet("gh-secure", flag.ContinueOnError)
+	fs.SetOutput(errOut)
+
+	fs.StringVar(&config.Owner, "owner", "", "Repository owner (user or organization)")
+	fs.StringVar(&config.Name, "name", "", "Repository name")
+	fs.BoolVar(&config.Assess, "assess", false, "Run security assessment (default when no mode flag is set)")
+	fs.BoolVar(&config.Apply, "apply", false, "Apply remediation to failing checks")
+	fs.BoolVar(&config.DryRun, "dry-run", false, "Preview planned remediations without modifying repository settings")
+	fs.BoolVar(&config.ForceUpdate, "force", false, "Skip the 5-second safety delay before --apply")
+	fs.BoolVar(&config.Debug, "debug", false, "Enable debug logging")
+	fs.BoolVar(&config.JSONOutput, "json", false, "Output results as machine-readable JSON on STDOUT")
 
 	// Configurable check parameters.
-	flag.IntVar(&config.MinReviewers, "min-reviewers", 1, "Minimum required approving PR reviewers")
-	flag.StringVar(&config.RawRequiredChecks, "required-checks", "", "Comma-separated status check contexts that must pass (e.g. 'ci/build,lint')")
-	flag.BoolVar(&config.RequireCodeOwners, "require-codeowners", false, "Require code owner reviews on PRs")
-
-	// Output format.
-	flag.BoolVar(&config.JSONOutput, "json", false, "Output results as JSON")
+	fs.IntVar(&config.MinReviewers, "min-reviewers", 1, "Minimum required approving PR reviewers (1-6)")
+	fs.StringVar(&config.RawRequiredChecks, "required-checks", "", "Comma-separated status check contexts that must pass (e.g. 'ci/build,lint')")
+	fs.BoolVar(&config.RequireCodeOwners, "require-codeowners", false, "Require Code Owner reviews on PRs")
 
 	// Auth flags.
-	flag.BoolVar(&af.Login, "login", false, "Authenticate via OAuth device flow")
-	flag.BoolVar(&af.Logout, "logout", false, "Clear cached authentication token")
-	flag.BoolVar(&af.Revoke, "revoke", false, "Revoke token: clear local cache and open GitHub settings to revoke server-side")
-	flag.StringVar(&af.ClientID, "client-id", "", "GitHub OAuth App client ID (required for --login)")
+	fs.BoolVar(&af.Login, "login", false, "Authenticate via OAuth device flow")
+	fs.BoolVar(&af.Logout, "logout", false, "Clear cached authentication token")
+	fs.BoolVar(&af.Revoke, "revoke", false, "Clear local cache and open GitHub settings to revoke server-side")
+	fs.StringVar(&af.ClientID, "client-id", "", "GitHub OAuth App client ID (required for --login)")
+	fs.StringVar(&af.GHUser, "gh-user", "", "GitHub CLI account username to authenticate as (via `gh auth token --user`)")
 
-	flag.Parse()
+	if err := fs.Parse(args); err != nil {
+		return nil, nil, err
+	}
 
-	// Parse comma-separated required checks.
-	if config.RawRequiredChecks != "" {
-		for _, c := range strings.Split(config.RawRequiredChecks, ",") {
-			c = strings.TrimSpace(c)
-			if c != "" {
-				config.RequiredChecks = append(config.RequiredChecks, c)
-			}
+	if fs.NArg() > 0 {
+		return nil, nil, fmt.Errorf("unexpected positional argument(s): %s", applog.SanitizeTerminal(strings.Join(fs.Args(), " ")))
+	}
+
+	visited := make(map[string]bool)
+	fs.Visit(func(f *flag.Flag) {
+		visited[f.Name] = true
+	})
+
+	if boolCount(config.Assess, config.Apply, config.DryRun) > 1 {
+		return nil, nil, errors.New("--assess, --apply, and --dry-run are mutually exclusive")
+	}
+
+	if boolCount(af.Login, af.Logout, af.Revoke) > 1 {
+		return nil, nil, errors.New("--login, --logout, and --revoke are mutually exclusive")
+	}
+
+	config.Owner = strings.TrimSpace(config.Owner)
+	config.Name = strings.TrimSpace(config.Name)
+	af.ClientID = strings.TrimSpace(af.ClientID)
+	af.GHUser = strings.TrimSpace(af.GHUser)
+
+	hasScanFlags := config.Owner != "" ||
+		config.Name != "" ||
+		visited["assess"] ||
+		visited["apply"] ||
+		visited["dry-run"] ||
+		visited["force"] ||
+		visited["json"] ||
+		visited["min-reviewers"] ||
+		visited["required-checks"] ||
+		visited["require-codeowners"]
+
+	if af.Logout || af.Revoke {
+		if hasScanFlags || visited["client-id"] || visited["gh-user"] || af.ClientID != "" || af.GHUser != "" {
+			return nil, nil, errors.New("--logout and --revoke cannot be combined with repository scan/apply, --json, or login flags")
+		}
+		return config, af, nil
+	}
+
+	if !af.Login && (visited["client-id"] || af.ClientID != "") {
+		return nil, nil, errors.New("--client-id can only be used with --login")
+	}
+
+	if af.ClientID != "" && !githubClientIDRe.MatchString(af.ClientID) {
+		return nil, nil, fmt.Errorf("invalid --client-id %q", applog.SanitizeTerminal(af.ClientID))
+	}
+
+	if af.Login {
+		if visited["gh-user"] || af.GHUser != "" {
+			return nil, nil, errors.New("--login and --gh-user are mutually exclusive")
+		}
+		if af.ClientID == "" {
+			return nil, nil, errors.New("--client-id is required for --login")
+		}
+		if hasScanFlags && (config.Owner == "" || config.Name == "") {
+			return nil, nil, errors.New("--owner and --name are both required when combining --login with scan, --apply, --dry-run, or --json flags")
 		}
 	}
 
-	// Default to assess mode when neither --assess nor --apply is specified.
-	if !config.Assess && !config.Apply {
+	if af.GHUser != "" {
+		validUser, uErr := auth.ValidateGHUser(af.GHUser)
+		if uErr != nil {
+			return nil, nil, uErr
+		}
+		af.GHUser = validUser
+	}
+
+	if config.MinReviewers < 1 || config.MinReviewers > 6 {
+		return nil, nil, fmt.Errorf("--min-reviewers must be between 1 and 6 (got %d)", config.MinReviewers)
+	}
+
+	if config.RawRequiredChecks != "" {
+		for c := range strings.SplitSeq(config.RawRequiredChecks, ",") {
+			c = strings.TrimSpace(c)
+			if c == "" {
+				continue
+			}
+			if len(c) > 255 || c != applog.SanitizeTerminal(c) {
+				return nil, nil, fmt.Errorf("invalid status check context %q", applog.SanitizeTerminal(c))
+			}
+			config.RequiredChecks = append(config.RequiredChecks, c)
+		}
+	}
+
+	if !config.Assess && !config.Apply && !config.DryRun {
 		config.Assess = true
 	}
 
-	// --login, --logout, and --revoke don't require --name/--owner.
-	if !af.Login && !af.Logout && !af.Revoke {
-		if config.Name == "" {
-			return nil, nil, fmt.Errorf("repository name is required")
-		}
+	if !af.Login || hasScanFlags {
 		if config.Owner == "" {
-			return nil, nil, fmt.Errorf("repository owner is required")
+			return nil, nil, errors.New("repository owner (--owner) is required")
+		}
+		if config.Name == "" {
+			return nil, nil, errors.New("repository name (--name) is required")
+		}
+		if !githubOwnerRe.MatchString(config.Owner) {
+			return nil, nil, fmt.Errorf("invalid repository owner %q", applog.SanitizeTerminal(config.Owner))
+		}
+		if !githubRepoNameRe.MatchString(config.Name) || config.Name == "." || config.Name == ".." {
+			return nil, nil, fmt.Errorf("invalid repository name %q", applog.SanitizeTerminal(config.Name))
 		}
 	}
 
 	return config, af, nil
 }
 
-func createGitHubClient(ctx context.Context, token string) *github.Client {
-	ts := oauth2.StaticTokenSource(
-		&oauth2.Token{AccessToken: token},
+func createGitHubClient(token string) (*github.Client, error) {
+	return github.NewClient(
+		github.WithAuthToken(token),
+		github.WithTimeout(defaultAPITimeout),
 	)
-	tc := oauth2.NewClient(ctx, ts)
-	return github.NewClient(tc)
 }
 
 func getRepoInfo(ctx context.Context, client *github.Client, config *settings.Config, caps *settings.TokenCapabilities) (*settings.RepoInfo, error) {
-	repo, _, err := client.Repositories.Get(ctx, config.Owner, config.Name)
+	repo, resp, err := client.Repositories.Get(ctx, config.Owner, config.Name)
 	if err != nil {
-		return nil, fmt.Errorf("failed to get repository info: %w", err)
+		if resp != nil && resp.StatusCode == 404 {
+			return nil, fmt.Errorf("repository %s/%s not found or inaccessible to authenticated user %q (if using multiple gh accounts, pass --gh-user <username>)",
+				config.Owner, config.Name, caps.Login)
+		}
+		return nil, err
 	}
 
-	return &settings.RepoInfo{
-		IsOrg:            repo.GetOwner().GetType() == "Organization",
+	isOrg := strings.EqualFold(repo.GetOwner().GetType(), "Organization")
+	isPro := caps.IsPro
+	isEnterprise := caps.IsEnterprise
+	if isOrg {
+		// Organization repositories derive paid feature entitlements strictly from
+		// the organization's plan (Team / Enterprise), never personal user plans.
+		isPro = false
+		isEnterprise = false
+		settings.EnrichOrgPlan(ctx, client, caps, config.Owner)
+		switch strings.ToLower(caps.OrgPlan) {
+		case "team":
+			isPro = true
+		case "enterprise":
+			isPro = true
+			isEnterprise = true
+		}
+	}
+
+	hasGHAS := false
+	if sa := repo.GetSecurityAndAnalysis(); sa != nil {
+		if sa.GetAdvancedSecurity().GetStatus() == "enabled" ||
+			sa.GetCodeSecurity().GetStatus() == "enabled" ||
+			sa.GetSecretScanning().GetStatus() == "enabled" {
+			hasGHAS = true
+		}
+	}
+
+	info := &settings.RepoInfo{
+		IsOrg:            isOrg,
 		IsPrivate:        repo.GetPrivate(),
-		IsPro:            caps.IsPro,
-		IsEnterprise:     caps.IsEnterprise,
+		IsPro:            isPro,
+		IsEnterprise:     isEnterprise,
+		HasGHAS:          hasGHAS,
 		PlanName:         caps.PlanName,
 		OrgPlan:          caps.OrgPlan,
 		HasIssues:        repo.GetHasIssues(),
@@ -116,37 +254,47 @@ func getRepoInfo(ctx context.Context, client *github.Client, config *settings.Co
 		AllowSquashMerge: repo.GetAllowSquashMerge(),
 		AllowMergeCommit: repo.GetAllowMergeCommit(),
 		AllowRebaseMerge: repo.GetAllowRebaseMerge(),
-	}, nil
+	}
+	info.SetSnapshot(settings.NewRepoSnapshot(repo))
+	return info, nil
 }
 
-// registerAllSettings adds every security check to the registry.
-// Order matters for --apply: branch_protection must be first because
-// sub-settings (signed commits, reviews, status checks, etc.) require
-// protection to exist before they can be enabled.
+// registerAllSettings adds all 17 security checks in dependency order.
+// Order matters for --apply:
+//   - branch_protection runs first among branch-protection checks
+//   - enforce_admins runs last among branch-protection checks so any classic
+//     protection bootstrapped on a partial-ruleset repo also enforces admins
+//   - vulnerability_alerts runs before dependabot_security_updates
+//   - secret_scanning runs before secret_scanning_push_protection
 func registerAllSettings(registry *settings.SecuritySettingsRegistry) {
-	// Foundation: branch protection must exist before sub-settings.
+	// 1. Foundation: branch protection must exist before sub-settings.
 	registry.RegisterSetting("branch_protection", settings.NewBranchProtectionManager())
 
-	// Branch protection sub-settings (depend on protection existing).
+	// 2. Branch protection / ruleset sub-settings (enforce_admins last).
 	registry.RegisterSetting("signed_commits", settings.NewSignedCommitsManager())
 	registry.RegisterSetting("require_pr_reviews", settings.NewRequirePRReviewsManager())
 	registry.RegisterSetting("dismiss_stale_reviews", settings.NewDismissStaleReviewsManager())
+	registry.RegisterSetting("conversation_resolution", settings.NewConversationResolutionManager())
 	registry.RegisterSetting("require_status_checks", settings.NewRequireStatusChecksManager())
-	registry.RegisterSetting("enforce_admins", settings.NewEnforceAdminsManager())
 	registry.RegisterSetting("force_push_protection", settings.NewForcePushProtectionManager())
 	registry.RegisterSetting("branch_deletion_protection", settings.NewBranchDeletionProtectionManager())
+	registry.RegisterSetting("enforce_admins", settings.NewEnforceAdminsManager())
 
-	// Repository-level settings (independent of branch protection).
+	// 3. Repository & GitHub Actions governance settings.
 	registry.RegisterSetting("delete_branch_on_merge", settings.NewDeleteBranchOnMergeManager())
-	registry.RegisterSetting("vulnerability_alerts", settings.NewVulnerabilityAlertsManager())
+	registry.RegisterSetting("actions_workflow_permissions", settings.NewActionsWorkflowPermissionsManager())
 
-	// Security features.
+	// 4. Dependabot & supply-chain security features.
+	registry.RegisterSetting("vulnerability_alerts", settings.NewVulnerabilityAlertsManager())
+	registry.RegisterSetting("dependabot_security_updates", settings.NewDependabotSecurityUpdatesManager())
+
+	// 5. Secret scanning, code scanning & researcher disclosure features.
 	registry.RegisterSetting("secret_scanning", settings.NewSecretScanningManager())
 	registry.RegisterSetting("secret_scanning_push_protection", settings.NewSecretScanningPushProtectionManager())
+	registry.RegisterSetting("code_scanning_default_setup", settings.NewCodeScanningDefaultSetupManager())
 	registry.RegisterSetting("private_vulnerability_reporting", settings.NewPrivateVulnReportingManager())
 }
 
-// printTokenSummary logs the detected token capabilities.
 func printTokenSummary(logger applog.Logger, caps *settings.TokenCapabilities, source auth.AuthSource) {
 	logger.Info("Token authenticated as: %s", caps.Login)
 	logger.Info("Auth source: %s", source)
@@ -156,58 +304,55 @@ func printTokenSummary(logger applog.Logger, caps *settings.TokenCapabilities, s
 	}
 	logger.Info("Plan: %s", plan)
 	if caps.IsFineGrained {
-		logger.Info("Token type: fine-grained PAT (scope pre-screening unavailable)")
+		logger.Info("Token type: fine-grained PAT or GitHub App (scope pre-screening unavailable)")
 	} else {
-		logger.Info("Token type: classic PAT")
-		logger.Info("Scopes: %s", strings.Join(caps.Scopes, ", "))
+		logger.Info("Token type: classic PAT / OAuth")
+		if len(caps.Scopes) == 0 {
+			logger.Info("Scopes: (none)")
+		} else {
+			logger.Info("Scopes: %s", strings.Join(caps.Scopes, ", "))
+		}
 	}
 	if caps.OrgPlan != "" {
 		logger.Info("Org plan: %s", caps.OrgPlan)
 	}
 }
 
-// printAssessmentReport prints a formatted table of assessment results
-// followed by a summary section with totals and skip/error reasons.
 func printAssessmentReport(logger applog.Logger, results []settings.AssessmentResult) {
 	logger.Info("")
 	logger.Info("%-8s  %-35s  %-8s  %s", "SEVERITY", "CHECK", "STATUS", "DETAIL")
 	logger.Info("%-8s  %-35s  %-8s  %s", "--------", "-----", "------", "------")
 
 	for _, r := range results {
+		detail := r.Detail
+		if r.PlannedAction != "" {
+			detail = fmt.Sprintf("%s -> would %s", detail, r.PlannedAction)
+		}
 		logger.Info("%-8s  %-35s  %-8s  %s",
 			r.Severity,
 			r.Name,
 			r.Status,
-			r.Detail,
+			detail,
 		)
 	}
 
-	// Tally results.
-	var pass, fail, skip, errCount int
+	s := summarizeResults(results)
+
+	logger.Info("")
+	logger.Info("Summary: %d passed, %d failed, %d skipped, %d errors  (total: %d)",
+		s.Passed, s.Failed, s.Skipped, s.Errors, s.Total)
+
 	var skipped []settings.AssessmentResult
 	var errored []settings.AssessmentResult
-
 	for _, r := range results {
 		switch r.Status {
-		case settings.StatusPass:
-			pass++
-		case settings.StatusFail:
-			fail++
 		case settings.StatusSkipped:
-			skip++
 			skipped = append(skipped, r)
 		case settings.StatusError:
-			errCount++
 			errored = append(errored, r)
 		}
 	}
 
-	// Summary line.
-	logger.Info("")
-	logger.Info("Summary: %d passed, %d failed, %d skipped, %d errors  (total: %d)",
-		pass, fail, skip, errCount, len(results))
-
-	// Itemize skipped checks with reasons.
 	if len(skipped) > 0 {
 		logger.Warn("")
 		logger.Warn("Skipped checks:")
@@ -216,7 +361,6 @@ func printAssessmentReport(logger applog.Logger, results []settings.AssessmentRe
 		}
 	}
 
-	// Itemize errored checks with reasons.
 	if len(errored) > 0 {
 		logger.Error("")
 		logger.Error("Errors:")
@@ -232,10 +376,11 @@ func printAssessmentReport(logger applog.Logger, results []settings.AssessmentRe
 type JSONReport struct {
 	Repository string                      `json:"repository"`
 	Mode       string                      `json:"mode"`
-	Results    []settings.AssessmentResult  `json:"results"`
-	Summary    JSONSummary                  `json:"summary"`
+	Results    []settings.AssessmentResult `json:"results"`
+	Summary    JSONSummary                 `json:"summary"`
 }
 
+// JSONSummary summarizes pass/fail/skip/error counts.
 type JSONSummary struct {
 	Total   int `json:"total"`
 	Passed  int `json:"passed"`
@@ -244,7 +389,7 @@ type JSONSummary struct {
 	Errors  int `json:"errors"`
 }
 
-func printJSONReport(config *settings.Config, mode string, results []settings.AssessmentResult) {
+func summarizeResults(results []settings.AssessmentResult) JSONSummary {
 	var s JSONSummary
 	for _, r := range results {
 		switch r.Status {
@@ -259,141 +404,215 @@ func printJSONReport(config *settings.Config, mode string, results []settings.As
 		}
 	}
 	s.Total = len(results)
+	return s
+}
 
+func printJSONReport(stdout io.Writer, config *settings.Config, mode string, results []settings.AssessmentResult) error {
 	report := JSONReport{
 		Repository: config.Owner + "/" + config.Name,
 		Mode:       mode,
 		Results:    results,
-		Summary:    s,
+		Summary:    summarizeResults(results),
 	}
 
-	data, _ := json.MarshalIndent(report, "", "  ")
-	fmt.Println(string(data))
+	data, err := json.MarshalIndent(report, "", "  ")
+	if err != nil {
+		return err
+	}
+	_, err = fmt.Fprintln(stdout, string(data))
+	return err
 }
 
-// outputReport dispatches to JSON or table report format.
-func outputReport(logger applog.Logger, config *settings.Config, mode string, results []settings.AssessmentResult) {
+func outputReport(stdout io.Writer, logger applog.Logger, config *settings.Config, mode string, results []settings.AssessmentResult) error {
 	if config.JSONOutput {
-		printJSONReport(config, mode, results)
-	} else {
-		printAssessmentReport(logger, results)
-	}
-}
-
-// countFailures returns how many results have a FAIL status.
-func countFailures(results []settings.AssessmentResult) int {
-	n := 0
-	for _, r := range results {
-		if r.Status == settings.StatusFail {
-			n++
+		if err := printJSONReport(stdout, config, mode, results); err != nil {
+			logger.Error("Failed to write JSON report: %v", err)
+			return err
 		}
+		return nil
 	}
-	return n
+	printAssessmentReport(logger, results)
+	return nil
 }
 
-func main() {
-	config, af, err := parseFlags()
+// runnerDeps allows tests to inject mock clients, auth options, and deterministic countdown hooks.
+type runnerDeps struct {
+	authOpts         *auth.ResolverOptions
+	newClient        func(token string) (*github.Client, error)
+	applyDelay       time.Duration
+	onCountdownStart func()
+}
+
+func run(ctx context.Context, args []string, stdout, stderr io.Writer, deps runnerDeps) int {
+	config, af, err := parseFlags(args, stderr)
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "Error: %v\n", err)
-		flag.Usage()
-		os.Exit(1)
+		if errors.Is(err, flag.ErrHelp) {
+			return exitOK
+		}
+		_, _ = fmt.Fprintf(stderr, "Error: %v\n", applog.ScrubLogMessage(err.Error()))
+		return exitUsage
 	}
 
-	logger := applog.NewLogger(config.Debug, config.JSONOutput)
-	ctx := context.Background()
+	infoWriter := stdout
+	if config.JSONOutput {
+		infoWriter = stderr
+	}
+	logger := applog.NewLoggerWithWriters(config.Debug, infoWriter, stderr)
 
-	// --- Handle --revoke ---
 	if af.Revoke {
-		if err := auth.Revoke(logger); err != nil {
-			logger.Error("Revoke failed: %v", err)
-			os.Exit(1)
+		var rErr error
+		if deps.authOpts != nil {
+			rErr = auth.RevokeWithOptions(logger, *deps.authOpts)
+		} else {
+			rErr = auth.Revoke(logger)
 		}
-		return
+		if rErr != nil {
+			logger.Error("Revoke failed: %v", rErr)
+			return exitFailed
+		}
+		return exitOK
 	}
 
-	// --- Handle --logout ---
 	if af.Logout {
-		if err := auth.Logout(logger); err != nil {
-			logger.Error("Logout failed: %v", err)
-			os.Exit(1)
+		var lErr error
+		if deps.authOpts != nil && deps.authOpts.Store != nil {
+			lErr = auth.LogoutWithStore(logger, deps.authOpts.Store)
+		} else {
+			lErr = auth.Logout(logger)
 		}
-		return
+		if lErr != nil {
+			logger.Error("Logout failed: %v", lErr)
+			return exitFailed
+		}
+		return exitOK
 	}
 
-	// --- Resolve authentication ---
-	authResult, err := auth.ResolveToken(logger, af.ClientID, af.Login)
+	var authResult *auth.AuthResult
+	if deps.authOpts != nil {
+		opts := *deps.authOpts
+		if af.GHUser != "" {
+			opts.GHUser = af.GHUser
+		}
+		authResult, err = auth.ResolveTokenWithOptions(ctx, logger, af.ClientID, af.Login, opts)
+	} else {
+		authResult, err = auth.ResolveToken(ctx, logger, af.ClientID, af.Login, af.GHUser)
+	}
 	if err != nil {
+		if errors.Is(ctx.Err(), context.Canceled) {
+			return exitInterrupted
+		}
 		logger.Error("%v", err)
-		os.Exit(1)
+		return exitFailed
 	}
 
-	// If --login only (no --name/--owner), just authenticate and exit.
 	if af.Login && config.Name == "" {
-		return
+		return exitOK
 	}
 
-	// --- GitHub client ---
-	client := createGitHubClient(ctx, authResult.Token)
-
-	// --- Pre-flight: detect token capabilities ---
-	caps, err := settings.DetectTokenCapabilities(ctx, client, config.Org)
+	clientFactory := deps.newClient
+	if clientFactory == nil {
+		clientFactory = createGitHubClient
+	}
+	client, err := clientFactory(authResult.Token)
 	if err != nil {
+		logger.Error("Failed to initialize GitHub client: %v", err)
+		return exitFailed
+	}
+
+	caps, err := settings.DetectTokenCapabilities(ctx, client, "")
+	if err != nil {
+		if errors.Is(ctx.Err(), context.Canceled) {
+			return exitInterrupted
+		}
 		logger.Error("Failed to detect token capabilities: %v", err)
-		os.Exit(1)
+		return exitFailed
+	}
+
+	repoInfo, err := getRepoInfo(ctx, client, config, caps)
+	if err != nil {
+		if errors.Is(ctx.Err(), context.Canceled) {
+			return exitInterrupted
+		}
+		logger.Error("Failed to get repository info: %v", err)
+		return exitFailed
 	}
 
 	printTokenSummary(logger, caps, authResult.Source)
 
-	// --- Fetch repo info ---
-	repoInfo, err := getRepoInfo(ctx, client, config, caps)
-	if err != nil {
-		logger.Error("Failed to get repository info: %v", err)
-		os.Exit(1)
-	}
-
-	// --- Build registry ---
 	registry := settings.NewSecuritySettingsRegistry(logger, caps)
 	registerAllSettings(registry)
 
-	// --- Run mode ---
 	if config.DryRun {
-		logger.Info("Running in dry-run mode — showing what --apply would do (no changes)")
+		logger.Info("Running in dry-run mode — previewing planned remediations (no changes applied)")
 		results := registry.AssessAll(ctx, client, *config, repoInfo)
-		outputReport(logger, config, "dry-run", results)
-		if f := countFailures(results); f > 0 {
-			logger.Info("%d check(s) would be remediated by --apply", f)
-		} else {
-			logger.Info("All checks passing — nothing to remediate.")
+		if err := outputReport(stdout, logger, config, "dry-run", results); err != nil {
+			return exitFailed
 		}
-		return
+		s := summarizeResults(results)
+		if s.Errors > 0 {
+			logger.Error("%d check(s) encountered API errors during dry-run", s.Errors)
+			return exitFailed
+		}
+		if s.Failed > 0 {
+			logger.Info("%d check(s) would be remediated by --apply", s.Failed)
+			return exitFailed
+		}
+		logger.Info("All checks passing — nothing to remediate.")
+		return exitOK
 	}
 
 	if config.Apply {
 		if !config.ForceUpdate {
-			logger.Warn("--apply will modify repository settings. Use --force to skip this warning.")
-			logger.Info("Proceeding in 5 seconds... (Ctrl+C to cancel)")
-			time.Sleep(5 * time.Second)
+			delay := deps.applyDelay
+			if delay <= 0 {
+				delay = defaultApplyDelay
+			}
+			logger.Warn("--apply will modify repository settings. Use --force to skip this delay.")
+			logger.Info("Proceeding in %s... (Ctrl+C to cancel)", delay)
+			timer := time.NewTimer(delay)
+			if deps.onCountdownStart != nil {
+				deps.onCountdownStart()
+			}
+			select {
+			case <-ctx.Done():
+				timer.Stop()
+				logger.Warn("Cancelled before applying changes.")
+				return exitInterrupted
+			case <-timer.C:
+			}
 		}
 		logger.Info("Applying remediation to %s/%s ...", config.Owner, config.Name)
 		results := registry.ApplyAll(ctx, client, *config, repoInfo)
-		outputReport(logger, config, "apply", results)
+		if err := outputReport(stdout, logger, config, "apply", results); err != nil {
+			return exitFailed
+		}
 
-		if f := countFailures(results); f > 0 {
-			logger.Error("%d check(s) still failing after remediation", f)
-			os.Exit(1)
+		s := summarizeResults(results)
+		if s.Failed > 0 || s.Errors > 0 {
+			logger.Error("%d check(s) failing and %d error(s) after remediation", s.Failed, s.Errors)
+			return exitFailed
 		}
 		logger.Info("All checks passing.")
-		return
+		return exitOK
 	}
 
-	// Default: assess
 	logger.Info("Assessing security posture for %s/%s ...", config.Owner, config.Name)
 	results := registry.AssessAll(ctx, client, *config, repoInfo)
-	outputReport(logger, config, "assess", results)
+	if err := outputReport(stdout, logger, config, "assess", results); err != nil {
+		return exitFailed
+	}
 
-	if f := countFailures(results); f > 0 {
-		logger.Error("%d check(s) failing", f)
-		os.Exit(1)
+	s := summarizeResults(results)
+	if s.Failed > 0 || s.Errors > 0 {
+		logger.Error("%d check(s) failing and %d error(s)", s.Failed, s.Errors)
+		return exitFailed
 	}
 	logger.Info("All checks passing.")
+	return exitOK
+}
+
+func main() {
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	os.Exit(run(ctx, os.Args[1:], os.Stdout, os.Stderr, runnerDeps{applyDelay: defaultApplyDelay}))
 }

@@ -5,15 +5,15 @@ import (
 	"fmt"
 	"sync"
 
-	"github.com/google/go-github/v68/github"
+	"github.com/google/go-github/v93/github"
 
-	applog "gh-secure-template-repo/internal/log"
+	applog "github.com/frozen425/gh-secure-template-repo/internal/log"
 )
 
-// SecuritySettingsRegistry manages all security settings.
+// SecuritySettingsRegistry manages registered repository security checks.
 type SecuritySettingsRegistry struct {
 	settings map[string]SecuritySettingManager
-	order    []string // insertion order for deterministic output
+	order    []string // deterministic registration & remediation dependency order
 	logger   applog.Logger
 	token    *TokenCapabilities
 }
@@ -42,7 +42,7 @@ func (r *SecuritySettingsRegistry) GetManager(name string) (SecuritySettingManag
 	return manager, exists
 }
 
-// GetValue retrieves the current value of a security setting.
+// GetValue retrieves the current value of a named security setting.
 func (r *SecuritySettingsRegistry) GetValue(ctx context.Context, name string, client *github.Client, config Config, info *RepoInfo) SecuritySettingValue {
 	if manager, exists := r.GetManager(name); exists {
 		return manager.GetValue(ctx, client, config, info)
@@ -53,9 +53,13 @@ func (r *SecuritySettingsRegistry) GetValue(ctx context.Context, name string, cl
 	}
 }
 
-// AssessAll evaluates every registered setting concurrently and returns
-// results in registration order.
+// AssessAll evaluates every registered setting concurrently against a shared
+// RepoSnapshot and returns results in deterministic registration order.
 func (r *SecuritySettingsRegistry) AssessAll(ctx context.Context, client *github.Client, config Config, info *RepoInfo) []AssessmentResult {
+	if info != nil {
+		info.EnsureSnapshot()
+	}
+
 	type indexedResult struct {
 		idx    int
 		result AssessmentResult
@@ -73,10 +77,8 @@ func (r *SecuritySettingsRegistry) AssessAll(ctx context.Context, client *github
 		}(i, name)
 	}
 
-	go func() {
-		wg.Wait()
-		close(ch)
-	}()
+	wg.Wait()
+	close(ch)
 
 	for ir := range ch {
 		results[ir.idx] = ir.result
@@ -84,7 +86,7 @@ func (r *SecuritySettingsRegistry) AssessAll(ctx context.Context, client *github
 	return results
 }
 
-// assessOne evaluates a single setting, handling scope-gating and availability.
+// assessOne evaluates a single setting, enforcing scope and plan/visibility gates.
 func (r *SecuritySettingsRegistry) assessOne(ctx context.Context, client *github.Client, config Config, info *RepoInfo, name string) AssessmentResult {
 	manager, exists := r.settings[name]
 	if !exists {
@@ -102,7 +104,6 @@ func (r *SecuritySettingsRegistry) assessOne(ctx context.Context, client *github
 		Severity:    setting.Severity,
 	}
 
-	// Check token scopes.
 	if r.token != nil {
 		for _, scope := range setting.RequiredScopes {
 			if !r.token.HasScope(scope) {
@@ -113,76 +114,139 @@ func (r *SecuritySettingsRegistry) assessOne(ctx context.Context, client *github
 		}
 	}
 
-	// Check availability (plan / visibility gating).
-	avail, reason := setting.IsAvailable(info)
-	if !avail {
-		base.Status = StatusSkipped
-		base.Detail = reason
-		return base
+	if setting.IsAvailable != nil {
+		avail, reason := setting.IsAvailable(info)
+		if !avail {
+			base.Status = StatusSkipped
+			base.Detail = reason
+			return base
+		}
 	}
 
 	value := manager.GetValue(ctx, client, config, info)
 	if value.Error != nil {
+		if reason, ok := isPlanGatedAPIError(value.Error); ok {
+			base.Status = StatusSkipped
+			base.Detail = reason
+			return base
+		}
 		base.Status = StatusError
 		base.Detail = value.Error.Error()
 		return base
 	}
 
+	if value.Skipped {
+		base.Status = StatusSkipped
+		if value.Detail != "" {
+			base.Detail = value.Detail
+		} else {
+			base.Detail = "not applicable"
+		}
+		return base
+	}
+
 	if value.Enabled {
 		base.Status = StatusPass
-		base.Detail = "enabled"
+		if value.Detail != "" {
+			base.Detail = value.Detail
+		} else {
+			base.Detail = "enabled"
+		}
 	} else {
 		base.Status = StatusFail
-		base.Detail = "not enabled"
+		if value.Detail != "" {
+			base.Detail = value.Detail
+		} else {
+			base.Detail = "not enabled"
+		}
+		if config.DryRun && setting.RemediationAction != "" {
+			base.PlannedAction = setting.RemediationAction
+		}
 	}
 	return base
 }
 
-// ApplyAll enables all checks that are currently failing.
-// Returns the list of results after attempting remediation.
+// ApplyAll remediates failing checks sequentially in dependency order, resets
+// the shared snapshot only after mutations, and re-runs AssessAll to verify live
+// convergence (Including newly bootstrapped classic branch protection when an
+// earlier check created it on a partial-ruleset repository).
 func (r *SecuritySettingsRegistry) ApplyAll(ctx context.Context, client *github.Client, config Config, info *RepoInfo) []AssessmentResult {
-	results := r.AssessAll(ctx, client, config, info)
-	for i, res := range results {
-		if res.Status != StatusFail {
-			continue
-		}
-		manager, _ := r.settings[res.Name]
-		if err := manager.Enable(ctx, client, config, info); err != nil {
-			results[i].Detail = fmt.Sprintf("remediation failed: %v", err)
-			results[i].Status = StatusError
-		} else {
-			results[i].Detail = "remediated"
-			results[i].Status = StatusPass
-		}
+	initial := r.AssessAll(ctx, client, config, info)
+	initialStatus := make(map[string]AssessmentStatus, len(initial))
+	for _, res := range initial {
+		initialStatus[res.Name] = res.Status
 	}
-	return results
-}
 
-// DebugPrintSettings prints all settings and their values (legacy helper).
-func (r *SecuritySettingsRegistry) DebugPrintSettings(ctx context.Context, client *github.Client, config Config, info *RepoInfo) {
-	r.logger.Debug("Security Settings Registry Contents:")
-	r.logger.Debug("Total registered settings: %d", len(r.settings))
+	remediatedNames := make(map[string]bool)
+	remediationErrors := make(map[string]error)
+	snapshotDirty := false
 
 	for _, name := range r.order {
-		manager := r.settings[name]
-		setting := manager.GetSetting()
-		value := manager.GetValue(ctx, client, config, info)
+		if err := ctx.Err(); err != nil {
+			remediationErrors[name] = err
+			break
+		}
+		status := initialStatus[name]
+		// Also re-check enforce_admins if an earlier step newly created classic branch
+		// protection during this ApplyAll pass (even if enforce_admins initially passed via ruleset).
+		if status != StatusFail && (name != "enforce_admins" || len(remediatedNames) == 0) {
+			continue
+		}
+		manager, ok := r.settings[name]
+		if !ok {
+			continue
+		}
 
-		r.logger.Debug("Setting: %s", name)
-		r.logger.Debug("  Description: %s", setting.Description)
-		r.logger.Debug("  Type: %v", setting.Type)
-		r.logger.Debug("  Visibility: %v", setting.Visibility)
-		r.logger.Debug("  Plan: %v", setting.Plan)
-		r.logger.Debug("  Severity: %v", setting.Severity)
-		r.logger.Debug("  Enabled: %v", value.Enabled)
-		if value.Error != nil {
-			r.logger.Debug("  Error: %v", value.Error)
+		if snapshotDirty {
+			if info != nil {
+				info.ResetSnapshot()
+			}
+			snapshotDirty = false
 		}
-		if value.Value != nil {
-			r.logger.Debug("  Value: %+v", value.Value)
+
+		if len(remediatedNames) > 0 {
+			liveVal := manager.GetValue(ctx, client, config, info)
+			if liveVal.Error == nil && (liveVal.Enabled || liveVal.Skipped) {
+				if status == StatusFail && liveVal.Enabled {
+					remediatedNames[name] = true
+				}
+				continue
+			}
 		}
-		avail, reason := setting.IsAvailable(info)
-		r.logger.Debug("  Available: %v (%s)", avail, reason)
-		r.logger.Debug("---")
+
+		err := manager.Enable(ctx, client, config, info)
+		snapshotDirty = true
+		if err != nil {
+			remediationErrors[name] = err
+		} else {
+			remediatedNames[name] = true
+		}
 	}
+
+	if info != nil {
+		info.ResetSnapshot()
+	}
+	verified := r.AssessAll(ctx, client, config, info)
+	for i := range verified {
+		name := verified[i].Name
+		if err, failed := remediationErrors[name]; failed {
+			if reason, ok := isPlanGatedAPIError(err); ok {
+				verified[i].Status = StatusSkipped
+				verified[i].Detail = reason
+				continue
+			}
+			verified[i].Status = StatusError
+			verified[i].Detail = fmt.Sprintf("remediation failed: %v", err)
+			continue
+		}
+		if remediatedNames[name] && verified[i].Status == StatusPass {
+			if verified[i].Detail == "enabled" {
+				verified[i].Detail = "remediated"
+			} else {
+				verified[i].Detail = fmt.Sprintf("remediated (%s)", verified[i].Detail)
+			}
+		}
+	}
+
+	return verified
 }

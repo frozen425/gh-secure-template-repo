@@ -2,13 +2,15 @@ package settings
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"net/http"
 
-	"github.com/google/go-github/v68/github"
+	"github.com/google/go-github/v93/github"
 )
 
-// BranchDeletionProtectionManager checks whether the default branch is
-// protected from deletion.
+// BranchDeletionProtectionManager checks whether the default branch is protected
+// from deletion (via classic branch protection or active ruleset).
 type BranchDeletionProtectionManager struct {
 	setting SecuritySetting
 }
@@ -16,16 +18,15 @@ type BranchDeletionProtectionManager struct {
 func NewBranchDeletionProtectionManager() *BranchDeletionProtectionManager {
 	return &BranchDeletionProtectionManager{
 		setting: SecuritySetting{
-			Name:           "branch_deletion_protection",
-			Description:    "Default branch is protected from deletion",
-			Type:           SecurityTypeBranchProtection,
-			Visibility:     VisibilityAny,
-			Plan:           PlanAny,
-			Severity:       SeverityHigh,
-			RequiredScopes: []string{"repo"},
-			IsAvailable: func(info *RepoInfo) (bool, string) {
-				return true, ""
-			},
+			Name:              "branch_deletion_protection",
+			Description:       "Default branch is protected from deletion",
+			RemediationAction: "disable branch deletions on default branch",
+			Type:              SecurityTypeBranchProtection,
+			Visibility:        VisibilityAny,
+			Plan:              PlanAny,
+			Severity:          SeverityHigh,
+			RequiredScopes:    []string{"repo"},
+			IsAvailable:       branchProtectionAvailable,
 		},
 	}
 }
@@ -33,48 +34,55 @@ func NewBranchDeletionProtectionManager() *BranchDeletionProtectionManager {
 func (m *BranchDeletionProtectionManager) GetSetting() SecuritySetting { return m.setting }
 
 func (m *BranchDeletionProtectionManager) GetValue(ctx context.Context, client *github.Client, config Config, info *RepoInfo) SecuritySettingValue {
-	protection, resp, err := client.Repositories.GetBranchProtection(ctx, config.Owner, config.Name, info.DefaultBranch)
+	branch := info.DefaultBranchName()
+	snap := info.EnsureSnapshot()
+	protection, notFound, err := snap.GetProtection(ctx, client, config.Owner, config.Name, branch)
 	if err != nil {
-		if resp != nil && resp.StatusCode == 404 {
-			return SecuritySettingValue{Enabled: false}
-		}
 		return SecuritySettingValue{Enabled: false, Error: fmt.Errorf("error checking branch deletion protection: %w", err)}
 	}
-
-	ad := protection.GetAllowDeletions()
-	if ad == nil {
-		// If AllowDeletions is nil, deletions are blocked (default when protection exists).
-		return SecuritySettingValue{Enabled: true}
+	if !notFound {
+		ad := protection.GetAllowDeletions()
+		if ad == nil || !ad.GetEnabled() {
+			return SecuritySettingValue{Enabled: true}
+		}
 	}
 
-	// AllowDeletions.Enabled == true means deletions ARE allowed → protection is OFF.
-	return SecuritySettingValue{
-		Enabled: !ad.Enabled,
+	rules, rErr := snap.GetBranchRules(ctx, client, config.Owner, config.Name, branch)
+	if rErr != nil {
+		return SecuritySettingValue{Enabled: false, Error: fmt.Errorf("error checking branch rules: %w", rErr)}
 	}
+	if rules != nil && len(rules.GetDeletion()) > 0 {
+		return SecuritySettingValue{
+			Enabled: true,
+			Detail:  "enabled (via ruleset)",
+		}
+	}
+
+	return SecuritySettingValue{Enabled: false}
 }
 
 func (m *BranchDeletionProtectionManager) Enable(ctx context.Context, client *github.Client, config Config, info *RepoInfo) error {
-	protection, _, err := client.Repositories.GetBranchProtection(ctx, config.Owner, config.Name, info.DefaultBranch)
-	if err != nil {
-		return fmt.Errorf("cannot read existing protection to update deletion setting: %w", err)
-	}
-
-	req := protectionToRequest(protection)
-	req.AllowDeletions = github.Ptr(false)
-
-	_, _, err = client.Repositories.UpdateBranchProtection(ctx, config.Owner, config.Name, info.DefaultBranch, req)
-	return err
+	return upsertBranchProtection(ctx, client, config.Owner, config.Name, info, func(req *github.ProtectionRequest) {
+		req.AllowDeletions = new(false)
+	})
 }
 
 func (m *BranchDeletionProtectionManager) Disable(ctx context.Context, client *github.Client, config Config, info *RepoInfo) error {
-	protection, _, err := client.Repositories.GetBranchProtection(ctx, config.Owner, config.Name, info.DefaultBranch)
+	branch := info.DefaultBranchName()
+	if branch == "" {
+		return errors.New("repository has no default branch (empty or uninitialized repository)")
+	}
+	protection, resp, err := client.Repositories.GetBranchProtection(ctx, config.Owner, config.Name, branch)
 	if err != nil {
+		if resp != nil && resp.StatusCode == http.StatusNotFound {
+			return nil
+		}
 		return fmt.Errorf("cannot read existing protection to update deletion setting: %w", err)
 	}
 
-	req := protectionToRequest(protection)
-	req.AllowDeletions = github.Ptr(true)
+	req := protectionToRequest(protection, info.IsOrgRepo())
+	req.AllowDeletions = new(true)
 
-	_, _, err = client.Repositories.UpdateBranchProtection(ctx, config.Owner, config.Name, info.DefaultBranch, req)
+	_, _, err = client.Repositories.UpdateBranchProtection(ctx, config.Owner, config.Name, branch, req)
 	return err
 }

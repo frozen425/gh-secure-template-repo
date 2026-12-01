@@ -2,13 +2,16 @@ package settings
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"net/http"
 
-	"github.com/google/go-github/v68/github"
+	"github.com/google/go-github/v93/github"
 )
 
-// RequirePRReviewsManager checks whether PRs require at least one approving
-// review before merging to the default branch.
+// RequirePRReviewsManager checks whether PRs targeting the default branch require
+// at least config.MinReviewers approving reviews (and Code Owner reviews when
+// config.RequireCodeOwners is true).
 type RequirePRReviewsManager struct {
 	setting SecuritySetting
 }
@@ -16,16 +19,15 @@ type RequirePRReviewsManager struct {
 func NewRequirePRReviewsManager() *RequirePRReviewsManager {
 	return &RequirePRReviewsManager{
 		setting: SecuritySetting{
-			Name:           "require_pr_reviews",
-			Description:    "Pull requests require at least 1 approving review",
-			Type:           SecurityTypeBranchProtection,
-			Visibility:     VisibilityAny,
-			Plan:           PlanAny,
-			Severity:       SeverityCritical,
-			RequiredScopes: []string{"repo"},
-			IsAvailable: func(info *RepoInfo) (bool, string) {
-				return true, ""
-			},
+			Name:              "require_pr_reviews",
+			Description:       "Pull requests require approving reviews before merge",
+			RemediationAction: "require approving pull request reviews on default branch",
+			Type:              SecurityTypeBranchProtection,
+			Visibility:        VisibilityAny,
+			Plan:              PlanAny,
+			Severity:          SeverityCritical,
+			RequiredScopes:    []string{"repo"},
+			IsAvailable:       branchProtectionAvailable,
 		},
 	}
 }
@@ -33,50 +35,111 @@ func NewRequirePRReviewsManager() *RequirePRReviewsManager {
 func (m *RequirePRReviewsManager) GetSetting() SecuritySetting { return m.setting }
 
 func (m *RequirePRReviewsManager) GetValue(ctx context.Context, client *github.Client, config Config, info *RepoInfo) SecuritySettingValue {
-	protection, resp, err := client.Repositories.GetBranchProtection(ctx, config.Owner, config.Name, info.DefaultBranch)
+	minRequired := max(config.MinReviewers, 1)
+	branch := info.DefaultBranchName()
+
+	snap := info.EnsureSnapshot()
+	protection, notFound, err := snap.GetProtection(ctx, client, config.Owner, config.Name, branch)
 	if err != nil {
-		if resp != nil && resp.StatusCode == 404 {
-			return SecuritySettingValue{Enabled: false}
-		}
 		return SecuritySettingValue{Enabled: false, Error: fmt.Errorf("error checking PR review requirements: %w", err)}
 	}
 
-	reviews := protection.GetRequiredPullRequestReviews()
-	if reviews == nil {
-		return SecuritySettingValue{Enabled: false}
+	var (
+		hasAnyPRPolicy      bool
+		effectiveMaxCount   int
+		effectiveCodeOwners bool
+	)
+
+	if !notFound {
+		if reviews := protection.GetRequiredPullRequestReviews(); reviews != nil {
+			hasAnyPRPolicy = true
+			effectiveMaxCount = reviews.RequiredApprovingReviewCount
+			effectiveCodeOwners = reviews.RequireCodeOwnerReviews
+			codeOwnersOK := !config.RequireCodeOwners || effectiveCodeOwners
+			if effectiveMaxCount >= minRequired && codeOwnersOK {
+				return SecuritySettingValue{
+					Enabled: true,
+					Value: map[string]any{
+						"required_approving_review_count": effectiveMaxCount,
+						"minimum_required":                minRequired,
+						"require_code_owner_reviews":      effectiveCodeOwners,
+						"source":                          "branch_protection",
+					},
+				}
+			}
+		}
 	}
 
-	count := reviews.RequiredApprovingReviewCount
-	minRequired := config.MinReviewers
-	if minRequired < 1 {
-		minRequired = 1
+	rules, rErr := snap.GetBranchRules(ctx, client, config.Owner, config.Name, branch)
+	if rErr != nil {
+		return SecuritySettingValue{Enabled: false, Error: fmt.Errorf("error checking branch rules: %w", rErr)}
+	}
+	if rules != nil {
+		for _, prRule := range rules.GetPullRequest() {
+			if prRule == nil {
+				continue
+			}
+			hasAnyPRPolicy = true
+			params := prRule.Parameters
+			if params.RequiredApprovingReviewCount > effectiveMaxCount {
+				effectiveMaxCount = params.RequiredApprovingReviewCount
+			}
+			if params.RequireCodeOwnerReview {
+				effectiveCodeOwners = true
+			}
+		}
+		if len(rules.GetPullRequest()) > 0 {
+			codeOwnersOK := !config.RequireCodeOwners || effectiveCodeOwners
+			if effectiveMaxCount >= minRequired && codeOwnersOK {
+				return SecuritySettingValue{
+					Enabled: true,
+					Detail:  "enabled (via ruleset)",
+					Value: map[string]any{
+						"required_approving_review_count": effectiveMaxCount,
+						"minimum_required":                minRequired,
+						"require_code_owner_reviews":      effectiveCodeOwners,
+						"source":                          "ruleset",
+					},
+				}
+			}
+		}
 	}
 
-	enabled := count >= minRequired
+	var failDetail string
+	if hasAnyPRPolicy {
+		if effectiveMaxCount < minRequired {
+			failDetail = fmt.Sprintf("approving reviews %d < required %d", effectiveMaxCount, minRequired)
+		} else if config.RequireCodeOwners && !effectiveCodeOwners {
+			failDetail = "code owner reviews not enabled"
+		}
+	}
+
 	return SecuritySettingValue{
-		Enabled: enabled,
-		Value: map[string]interface{}{
-			"required_approving_review_count": count,
-			"minimum_required":               minRequired,
-			"require_code_owner_reviews":      reviews.RequireCodeOwnerReviews,
-		},
+		Enabled: false,
+		Detail:  failDetail,
 	}
 }
 
 func (m *RequirePRReviewsManager) Enable(ctx context.Context, client *github.Client, config Config, info *RepoInfo) error {
-	minRequired := config.MinReviewers
-	if minRequired < 1 {
-		minRequired = 1
-	}
-	req := &github.PullRequestReviewsEnforcementUpdate{
-		RequiredApprovingReviewCount: minRequired,
-		RequireCodeOwnerReviews:     github.Ptr(config.RequireCodeOwners),
-	}
-	_, _, err := client.Repositories.UpdatePullRequestReviewEnforcement(ctx, config.Owner, config.Name, info.DefaultBranch, req)
-	return err
+	minRequired := max(config.MinReviewers, 1)
+	return updatePRReviewEnforcement(ctx, client, config.Owner, config.Name, info, minRequired, true, func(req *github.PullRequestReviewsEnforcementUpdate) {
+		if req.RequiredApprovingReviewCount < minRequired {
+			req.RequiredApprovingReviewCount = minRequired
+		}
+		if config.RequireCodeOwners {
+			req.RequireCodeOwnerReviews = new(true)
+		}
+	})
 }
 
 func (m *RequirePRReviewsManager) Disable(ctx context.Context, client *github.Client, config Config, info *RepoInfo) error {
-	_, err := client.Repositories.RemovePullRequestReviewEnforcement(ctx, config.Owner, config.Name, info.DefaultBranch)
+	branch := info.DefaultBranchName()
+	if branch == "" {
+		return errors.New("repository has no default branch (empty or uninitialized repository)")
+	}
+	resp, err := client.Repositories.RemovePullRequestReviewEnforcement(ctx, config.Owner, config.Name, branch)
+	if err != nil && resp != nil && resp.StatusCode == http.StatusNotFound {
+		return nil
+	}
 	return err
 }

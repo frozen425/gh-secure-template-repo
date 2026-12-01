@@ -2,13 +2,17 @@ package settings
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"maps"
+	"net/http"
+	"strings"
 
-	"github.com/google/go-github/v68/github"
+	"github.com/google/go-github/v93/github"
 )
 
-// RequireStatusChecksManager checks whether the default branch requires
-// status checks to pass before merging.
+// RequireStatusChecksManager checks whether the default branch requires strict
+// status checks (and all user-specified --required-checks contexts) before merge.
 type RequireStatusChecksManager struct {
 	setting SecuritySetting
 }
@@ -16,16 +20,15 @@ type RequireStatusChecksManager struct {
 func NewRequireStatusChecksManager() *RequireStatusChecksManager {
 	return &RequireStatusChecksManager{
 		setting: SecuritySetting{
-			Name:           "require_status_checks",
-			Description:    "Status checks must pass before merging",
-			Type:           SecurityTypeBranchProtection,
-			Visibility:     VisibilityAny,
-			Plan:           PlanAny,
-			Severity:       SeverityHigh,
-			RequiredScopes: []string{"repo"},
-			IsAvailable: func(info *RepoInfo) (bool, string) {
-				return true, ""
-			},
+			Name:              "require_status_checks",
+			Description:       "Status checks must pass before merging",
+			RemediationAction: "enable strict required status checks on default branch",
+			Type:              SecurityTypeBranchProtection,
+			Visibility:        VisibilityAny,
+			Plan:              PlanAny,
+			Severity:          SeverityHigh,
+			RequiredScopes:    []string{"repo"},
+			IsAvailable:       branchProtectionAvailable,
 		},
 	}
 }
@@ -33,78 +36,189 @@ func NewRequireStatusChecksManager() *RequireStatusChecksManager {
 func (m *RequireStatusChecksManager) GetSetting() SecuritySetting { return m.setting }
 
 func (m *RequireStatusChecksManager) GetValue(ctx context.Context, client *github.Client, config Config, info *RepoInfo) SecuritySettingValue {
-	protection, resp, err := client.Repositories.GetBranchProtection(ctx, config.Owner, config.Name, info.DefaultBranch)
+	branch := info.DefaultBranchName()
+	snap := info.EnsureSnapshot()
+	protection, notFound, err := snap.GetProtection(ctx, client, config.Owner, config.Name, branch)
 	if err != nil {
-		if resp != nil && resp.StatusCode == 404 {
-			return SecuritySettingValue{Enabled: false}
-		}
 		return SecuritySettingValue{Enabled: false, Error: fmt.Errorf("error checking status checks: %w", err)}
 	}
 
-	checks := protection.GetRequiredStatusChecks()
-	if checks == nil {
-		return SecuritySettingValue{Enabled: false}
-	}
-
-	// If the user specified required check contexts, verify they are all present.
-	missingContexts := []string{}
-	if len(config.RequiredChecks) > 0 && checks.Contexts != nil {
-		existing := map[string]bool{}
-		for _, c := range *checks.Contexts {
-			existing[c] = true
-		}
-		for _, req := range config.RequiredChecks {
-			if !existing[req] {
-				missingContexts = append(missingContexts, req)
+	var (
+		hasStatusCheckPolicy bool
+		classicStrict        bool
+		classicContexts      = make(map[string]bool)
+	)
+	if !notFound {
+		if sc := protection.GetRequiredStatusChecks(); sc != nil {
+			hasStatusCheckPolicy = true
+			classicStrict = sc.Strict
+			classicContexts = collectProtectionCheckContexts(sc)
+			missing := findMissingCheckContexts(classicContexts, config.RequiredChecks)
+			if classicStrict && len(missing) == 0 && len(classicContexts) > 0 {
+				return SecuritySettingValue{
+					Enabled: true,
+					Value: map[string]any{
+						"strict":   sc.Strict,
+						"contexts": classicContexts,
+						"source":   "branch_protection",
+					},
+				}
 			}
 		}
 	}
 
-	enabled := checks.Strict && len(missingContexts) == 0
+	rules, rErr := snap.GetBranchRules(ctx, client, config.Owner, config.Name, branch)
+	if rErr != nil {
+		return SecuritySettingValue{Enabled: false, Error: fmt.Errorf("error checking branch rules: %w", rErr)}
+	}
+
+	unionContexts := maps.Clone(classicContexts)
+	anyStrict := classicStrict
+
+	if rules != nil && len(rules.GetRequiredStatusChecks()) > 0 {
+		hasStatusCheckPolicy = true
+		for _, scRule := range rules.GetRequiredStatusChecks() {
+			if scRule == nil {
+				continue
+			}
+			params := scRule.Parameters
+			if params.StrictRequiredStatusChecksPolicy {
+				anyStrict = true
+			}
+			for _, rc := range params.RequiredStatusChecks {
+				if c := rc.GetContext(); c != "" {
+					unionContexts[c] = true
+				}
+			}
+		}
+		missing := findMissingCheckContexts(unionContexts, config.RequiredChecks)
+		if anyStrict && len(missing) == 0 && len(unionContexts) > 0 {
+			return SecuritySettingValue{
+				Enabled: true,
+				Detail:  "enabled (via ruleset)",
+				Value: map[string]any{
+					"strict":   true,
+					"contexts": unionContexts,
+					"source":   "ruleset",
+				},
+			}
+		}
+	}
+
+	var failDetail string
+	if hasStatusCheckPolicy {
+		missing := findMissingCheckContexts(unionContexts, config.RequiredChecks)
+		switch {
+		case !anyStrict:
+			failDetail = "strict up-to-date branch requirement is disabled"
+		case len(missing) > 0:
+			failDetail = fmt.Sprintf("missing required checks: %s", strings.Join(missing, ", "))
+		case len(unionContexts) == 0:
+			failDetail = "strict enabled but 0 status check contexts configured"
+		}
+	}
+
 	return SecuritySettingValue{
-		Enabled: enabled,
-		Value: map[string]interface{}{
-			"strict":           checks.Strict,
-			"contexts":         checks.Contexts,
-			"missing_contexts": missingContexts,
-		},
+		Enabled: false,
+		Detail:  failDetail,
 	}
 }
 
+func collectProtectionCheckContexts(sc *github.RequiredStatusChecks) map[string]bool {
+	existing := make(map[string]bool)
+	if sc == nil {
+		return existing
+	}
+	if sc.Checks != nil {
+		for _, c := range *sc.Checks {
+			if c != nil && c.Context != "" {
+				existing[c.Context] = true
+			}
+		}
+	}
+	if sc.Contexts != nil {
+		for _, c := range *sc.Contexts {
+			if c != "" {
+				existing[c] = true
+			}
+		}
+	}
+	return existing
+}
+
+func findMissingCheckContexts(existing map[string]bool, required []string) []string {
+	missing := make([]string, 0)
+	for _, req := range required {
+		if !existing[req] {
+			missing = append(missing, req)
+		}
+	}
+	return missing
+}
+
 func (m *RequireStatusChecksManager) Enable(ctx context.Context, client *github.Client, config Config, info *RepoInfo) error {
-	req := &github.RequiredStatusChecksRequest{
-		Strict: github.Ptr(true),
+	branch := info.DefaultBranchName()
+	if branch == "" {
+		return errors.New("repository has no default branch (empty or uninitialized repository)")
 	}
-	// If the user specified required check contexts, configure them.
-	if len(config.RequiredChecks) > 0 {
-		checks := make([]*github.RequiredStatusCheck, len(config.RequiredChecks))
-		for i, c := range config.RequiredChecks {
-			checks[i] = &github.RequiredStatusCheck{Context: c}
-		}
-		req.Checks = checks
+
+	protection, pResp, pErr := client.Repositories.GetBranchProtection(ctx, config.Owner, config.Name, branch)
+	if pErr != nil && (pResp == nil || pResp.StatusCode != http.StatusNotFound) {
+		return fmt.Errorf("reading existing branch protection: %w", pErr)
 	}
-	_, resp, err := client.Repositories.UpdateRequiredStatusChecks(ctx, config.Owner, config.Name, info.DefaultBranch, req)
-	if err != nil && resp != nil && resp.StatusCode == 404 {
-		// Status checks not yet enabled — add them via branch protection update.
-		protection, _, getErr := client.Repositories.GetBranchProtection(ctx, config.Owner, config.Name, info.DefaultBranch)
-		if getErr != nil {
-			return fmt.Errorf("cannot read existing protection to add status checks: %w", getErr)
+
+	var mergedChecks []*github.RequiredStatusCheck
+	if protection != nil {
+		mergedChecks = extractRequiredStatusChecks(protection.GetRequiredStatusChecks())
+	}
+	seen := make(map[string]bool, len(mergedChecks)+len(config.RequiredChecks))
+	for _, c := range mergedChecks {
+		seen[c.Context] = true
+	}
+	for _, reqCtx := range config.RequiredChecks {
+		if reqCtx != "" && !seen[reqCtx] {
+			seen[reqCtx] = true
+			mergedChecks = append(mergedChecks, &github.RequiredStatusCheck{Context: reqCtx})
 		}
-		pReq := protectionToRequest(protection)
-		checks := req.Checks
-		if checks == nil {
-			checks = make([]*github.RequiredStatusCheck, 0)
-		}
-		pReq.RequiredStatusChecks = &github.RequiredStatusChecks{
-			Strict: true,
-			Checks: &checks,
-		}
-		_, _, err = client.Repositories.UpdateBranchProtection(ctx, config.Owner, config.Name, info.DefaultBranch, pReq)
+	}
+
+	if len(mergedChecks) == 0 {
+		return errors.New("no status check contexts configured or supplied; pass --required-checks <ctx1,ctx2> to enable require_status_checks")
+	}
+
+	if protection == nil {
+		return upsertBranchProtection(ctx, client, config.Owner, config.Name, info, func(pReq *github.ProtectionRequest) {
+			pReq.RequiredStatusChecks = &github.RequiredStatusChecks{
+				Strict: true,
+				Checks: &mergedChecks,
+			}
+		})
+	}
+
+	updateReq := &github.RequiredStatusChecksRequest{
+		Strict: new(true),
+		Checks: mergedChecks,
+	}
+	_, resp, err := client.Repositories.UpdateRequiredStatusChecks(ctx, config.Owner, config.Name, branch, updateReq)
+	if err != nil && resp != nil && resp.StatusCode == http.StatusNotFound {
+		return upsertBranchProtection(ctx, client, config.Owner, config.Name, info, func(pReq *github.ProtectionRequest) {
+			pReq.RequiredStatusChecks = &github.RequiredStatusChecks{
+				Strict: true,
+				Checks: &mergedChecks,
+			}
+		})
 	}
 	return err
 }
 
 func (m *RequireStatusChecksManager) Disable(ctx context.Context, client *github.Client, config Config, info *RepoInfo) error {
-	_, err := client.Repositories.RemoveRequiredStatusChecks(ctx, config.Owner, config.Name, info.DefaultBranch)
+	branch := info.DefaultBranchName()
+	if branch == "" {
+		return errors.New("repository has no default branch (empty or uninitialized repository)")
+	}
+	resp, err := client.Repositories.RemoveRequiredStatusChecks(ctx, config.Owner, config.Name, branch)
+	if err != nil && resp != nil && resp.StatusCode == http.StatusNotFound {
+		return nil
+	}
 	return err
 }
